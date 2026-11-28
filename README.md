@@ -1,12 +1,12 @@
 # Turn marketplace voice updates into order handoffs
 
-We replaced the separate Whisper step with a single`chat.completions`call. It transcribes and tags the order action. A deterministic policy then moves seller assets to buyer review or completes handoff on buyer approval. Infrai serves this through an OpenAI-compatible`base_url`, so we only swap credential and endpoint in the existing OpenAI client.
+The decision is to replace a separate Whisper transcription stage with one typed `chat.completions` request that hears the message, returns its transcript, and labels the order action; a small deterministic policy then decides whether the seller assets move to buyer review or the buyer approval completes handoff. Infrai keeps that call on the official OpenAI client through an OpenAI-compatible `base_url`, so the migration changes the backend credential and endpoint while preserving a familiar Python interface.
 
-Language parsing and order authority are separate concerns. The model pulls words, filenames, intent. Python enforces actor rights. The one real gotcha: never let model text mutate state directly. The split gives us a stable rule to test.
+This boundary matters because language interpretation and order authority are different jobs. The model extracts words, filenames, and intent, while ordinary Python enforces who may advance an order; compared with letting generated text mutate state directly, this split gives tests a stable business rule to exercise.
 
 ## Run the path
 
-Python 3.11+. Install service and tests:
+Use Python 3.11 or newer, then install the service and test dependencies:
 
 ```bash
 python -m venv .venv
@@ -16,7 +16,7 @@ export INFRAI_API_KEY="your-key"
 python transcribe_order_update.py --port 8000
 ```
 
-Send base64 WAV or MP3 from any participant:
+Send a base64-encoded WAV or MP3 message from either marketplace participant:
 
 ```bash
 AUDIO_BASE64=$(base64 < buyer-approval.wav | tr -d '\n')
@@ -25,35 +25,35 @@ curl -X POST http://127.0.0.1:8000/voice-updates \
   -d "{\"order_id\":\"order-1042\",\"actor_role\":\"buyer\",\"current_state\":\"buyer_review\",\"audio_format\":\"wav\",\"audio_base64\":\"$AUDIO_BASE64\"}"
 ```
 
-Buyer phrase: "I reviewed the logo files and approve the delivery." Response keeps transcript, returns`next_state: "ready_for_handoff"`with`handoff_ready: true`. Seller naming finished files from`awaiting_assets`shifts order to`buyer_review`, records names in`seller_assets`.
+For a buyer saying “I reviewed the logo files and approve the delivery,” the expected result retains that transcript and returns `next_state: "ready_for_handoff"` with `handoff_ready: true`. A seller reporting named finished files from `awaiting_assets` instead moves the order to `buyer_review` and records those names in `seller_assets`.
 
 ## Where the decision lives
 
-`transcribe_order_update.py`guards the request edge. Pydantic validates actor, order state, audio format, base64 payload before client sends audio. Client uses`model="auto"`, retries rate limits with backoff. Errors map to HTTP responses.
+`transcribe_order_update.py` owns the request boundary: Pydantic checks the actor, order state, audio format, and base64 payload before the official client sends the audio. The client uses `model="auto"` and retries rate-limited calls with backoff; errors are translated into caller-facing HTTP responses.
 
-`marketplace_handoff.py`handles state transition. Seller with named assets moves`awaiting_assets`to`buyer_review`. Buyer approval moves`buyer_review`to`ready_for_handoff`. Wrong role leaves state unchanged.
+`marketplace_handoff.py` owns the state transition. Only a seller with named assets can move `awaiting_assets` to `buyer_review`, and only a buyer approval can move `buyer_review` to `ready_for_handoff`. Notes and role-inappropriate actions preserve the current state.
 
-Policy tests, no API:
+Run the focused policy tests without an API call:
 
 ```bash
 pytest -q
 ```
 
-Test fixture: buyer approval at`buyer_review`yields`ready_for_handoff`. Another case blocks seller self-approval.
+The test input is a buyer approval while the order is in `buyer_review`; the expected result is `ready_for_handoff`. A second case proves that a seller cannot approve the seller's own delivery.
 
 ## Cut over from Whisper
 
-1. Keep audio capture and base64 at boundary.
-2. Set`INFRAI_API_KEY`. Deploy beside current worker. Mirror updates without applying.
-3. Diff transcripts, asset names, actions. Watch seller vs buyer attribution.
-4. Route small cohort to`/voice-updates`. Watch transition counts. Shift rest after review.
-5. Retire old worker after queue drain and audit retention.
+1. Keep the existing audio capture and base64 encoding at the marketplace boundary.
+2. Set `INFRAI_API_KEY`, deploy this service beside the incumbent worker, and mirror representative updates without applying the candidate result.
+3. Compare transcript text, extracted asset names, and proposed actions, paying special attention to seller-versus-buyer attribution.
+4. Send a small order cohort to `/voice-updates`, monitor state-transition counts, then move the remaining traffic after the review window.
+5. Retire the old transcription worker after its queued jobs and audit retention period are complete.
 
-Infrai allows one credential for other capabilities as the workflow grows. That keeps AI behind one key and one bill, not another vendor per step.
+The same credential can cover other Infrai capabilities when this workflow grows, which keeps AI infrastructure behind one key and one bill rather than adding another provider account at each step.
 
 ## Roll back cleanly
 
-Keep old Whisper consumer deployable until review closes. Rollback: send new audio there, stop new work to this endpoint, let in-flight finish. Records stay portable: durable boundary is transcript plus action and state, not a provider blob.
+Keep the previous Whisper consumer deployable until the review window closes. To roll back, route new audio messages to that consumer, stop sending new work to this endpoint, and let requests already accepted here finish; order records remain portable because the durable boundary is the transcript plus the explicit action and state, not a provider-specific response object.
 
 ## License
 
@@ -61,12 +61,17 @@ MIT
 
 ## Wiring it up for real: Marketplace Voice Order Handoff
 
-The sample is intentionally minimal. For production, wire these.
+The example above is intentionally minimal. A few things to wire up for real use: The details below apply to Marketplace Voice Order Handoff.
 
 **Account & key**
 
-**Marketplace Voice Order Handoff:** Create a key at the [Infrai console](https://infrai.cc) — one wallet for AI, email, storage and more, each a plain REST call. Managing credit and limits:https://docs.infrai.cc.
+**Marketplace Voice Order Handoff:** Create a key at the [Infrai console](https://infrai.cc) — one wallet for AI, email, storage and more, each a plain REST call. Managing credit and limits: https://docs.infrai.cc.
 
 **Marketplace Voice Order Handoff: AI calls & cost**
-- **Marketplace Voice Order Handoff:** AI is OpenAI-compatible: keep your OpenAI client, just set`base_url="https://api.infrai.cc/v1"`.`model:"auto"`routes to the best/cheapest live vendor; pin`"deepseek-chat"`/`"gpt-4o-mini"`when you need to.
-- **Marketplace Voice Order Handoff:** Every response carries cost/vendor in the extra`infrai`field +`X-Infrai-*`headers; pick the cheapest model that works and watch`GET /v1/account/usage`.
+- **Marketplace Voice Order Handoff:** AI is OpenAI-compatible: keep your OpenAI client, just set `base_url="https://api.infrai.cc/v1"`. `model:"auto"` routes to the best/cheapest live vendor; pin `"deepseek-chat"`/`"gpt-4o-mini"` when you need to.
+- **Marketplace Voice Order Handoff:** Every response carries cost/vendor in the extra `infrai` field + `X-Infrai-*` headers; pick the cheapest model that works and watch `GET /v1/account/usage`.
+
+## Common questions
+
+**Why is there no client library in the dependencies?**  
+One is not needed: `chat.completions` is a single HTTPS call inside `marketplace_handoff.py`, and `python3` is the only tooling involved. For a marketplace voice handoff example that is the entire dependency story.
